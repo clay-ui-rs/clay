@@ -1024,7 +1024,13 @@ typedef struct                                      \
                                                     \
 CLAY__ARRAY_DEFINE_FUNCTIONS(typeName, arrayName)   \
 
-Clay_Context *Clay__currentContext;
+#if defined(__cplusplus)
+static thread_local Clay_Context *Clay__currentContext;
+#elif defined(CLAY_WASM)
+static Clay_Context *Clay__currentContext;
+#else
+static _Thread_local Clay_Context *Clay__currentContext;
+#endif
 int32_t Clay__defaultMaxElementCount = 8192;
 int32_t Clay__defaultMaxMeasureTextWordCacheCount = 16384;
 
@@ -1246,7 +1252,9 @@ struct Clay_Context {
     uint32_t debugSelectedElementId;
     uint32_t generation;
     uintptr_t arenaResetOffset;
+    Clay_Dimensions (*measureTextFunction)(Clay_StringSlice, Clay_TextElementConfig *, void *);
     void *measureTextUserData;
+    Clay_Vector2 (*queryScrollOffsetFunction)(uint32_t, void *);
     void *queryScrollOffsetUserData;
     Clay_Arena internalArena;
     // Layout Elements / Render Commands
@@ -1301,6 +1309,9 @@ Clay_Context* Clay__Context_Allocate_Arena(Clay_Arena *arena) {
 }
 
 Clay_String Clay__WriteStringToCharBuffer(Clay__charArray *buffer, Clay_String string) {
+    if (string.length < 0 || buffer->length < 0 || buffer->length > buffer->capacity || string.length > buffer->capacity - buffer->length) {
+        return CLAY__INIT(Clay_String) {0};
+    }
     for (int32_t i = 0; i < string.length; i++) {
         buffer->internalArray[buffer->length + i] = string.chars[i];
     }
@@ -1312,8 +1323,8 @@ Clay_String Clay__WriteStringToCharBuffer(Clay__charArray *buffer, Clay_String s
     __attribute__((import_module("clay"), import_name("measureTextFunction"))) Clay_Dimensions Clay__MeasureText(Clay_StringSlice text, Clay_TextElementConfig *config, void *userData);
     __attribute__((import_module("clay"), import_name("queryScrollOffsetFunction"))) Clay_Vector2 Clay__QueryScrollOffset(uint32_t elementId, void *userData);
 #else
-    Clay_Dimensions (*Clay__MeasureText)(Clay_StringSlice text, Clay_TextElementConfig *config, void *userData);
-    Clay_Vector2 (*Clay__QueryScrollOffset)(uint32_t elementId, void *userData);
+    #define Clay__MeasureText (context->measureTextFunction)
+    #define Clay__QueryScrollOffset (context->queryScrollOffsetFunction)
 #endif
 
 Clay_LayoutElement* Clay__GetOpenLayoutElement(void) {
@@ -2475,19 +2486,22 @@ Clay_String Clay__IntToString(int32_t integer) {
         return CLAY__INIT(Clay_String) { .length = 1, .chars = "0" };
     }
     Clay_Context* context = Clay_GetCurrentContext();
+    // An int32 plus its sign requires at most 11 bytes. Keep debug formatting from
+    // writing past dynamicStringData when the element capacity is unusually small.
+    if (context->dynamicStringData.length > context->dynamicStringData.capacity - 11) {
+        return CLAY_STRING("?");
+    }
     char *chars = (char *)(context->dynamicStringData.internalArray + context->dynamicStringData.length);
     int32_t length = 0;
-    int32_t sign = integer;
-
-    if (integer < 0) {
-        integer = -integer;
-    }
-    while (integer > 0) {
-        chars[length++] = (char)(integer % 10 + '0');
-        integer /= 10;
+    bool negative = integer < 0;
+    // Avoid signed overflow for INT32_MIN.
+    uint32_t magnitude = negative ? (uint32_t)(-(int64_t)integer) : (uint32_t)integer;
+    while (magnitude > 0) {
+        chars[length++] = (char)(magnitude % 10 + '0');
+        magnitude /= 10;
     }
 
-    if (sign < 0) {
+    if (negative) {
         chars[length++] = '-';
     }
 
@@ -3847,10 +3861,14 @@ uint32_t Clay__debugViewWidth = 400;
 Clay_Color Clay__debugViewHighlightColor = { 168, 66, 28, 100 };
 
 Clay__WarningArray Clay__WarningArray_Allocate_Arena(int32_t capacity, Clay_Arena *arena) {
-    size_t totalSizeBytes = capacity * sizeof(Clay_String);
     Clay__WarningArray array = {.capacity = capacity, .length = 0};
-    uintptr_t nextAllocOffset = arena->nextAllocation + (64 - (arena->nextAllocation % 64));
-    if (nextAllocOffset + totalSizeBytes <= arena->capacity) {
+    size_t itemSize = sizeof(Clay__Warning);
+    bool sizeIsValid = capacity > 0 && (size_t)capacity <= SIZE_MAX / itemSize;
+    size_t totalSizeBytes = sizeIsValid ? (size_t)capacity * itemSize : 0;
+    uintptr_t alignment = (64 - (arena->nextAllocation % 64)) & 63;
+    bool offsetIsValid = arena->nextAllocation <= SIZE_MAX - alignment;
+    uintptr_t nextAllocOffset = offsetIsValid ? arena->nextAllocation + alignment : SIZE_MAX;
+    if (sizeIsValid && nextAllocOffset <= arena->capacity && totalSizeBytes <= arena->capacity - nextAllocOffset) {
         array.internalArray = (Clay__Warning*)((uintptr_t)arena->memory + (uintptr_t)nextAllocOffset);
         arena->nextAllocation = nextAllocOffset + totalSizeBytes;
     }
@@ -3874,9 +3892,12 @@ Clay__Warning *Clay__WarningArray_Add(Clay__WarningArray *array, Clay__Warning i
 
 void* Clay__Array_Allocate_Arena(int32_t capacity, uint32_t itemSize, Clay_Arena *arena)
 {
-    size_t totalSizeBytes = capacity * itemSize;
-    uintptr_t nextAllocOffset = arena->nextAllocation + ((64 - (arena->nextAllocation % 64)) & 63);
-    if (nextAllocOffset + totalSizeBytes <= arena->capacity) {
+    bool sizeIsValid = capacity > 0 && itemSize > 0 && (size_t)capacity <= SIZE_MAX / itemSize;
+    size_t totalSizeBytes = sizeIsValid ? (size_t)capacity * itemSize : 0;
+    uintptr_t alignment = (64 - (arena->nextAllocation % 64)) & 63;
+    bool offsetIsValid = arena->nextAllocation <= SIZE_MAX - alignment;
+    uintptr_t nextAllocOffset = offsetIsValid ? arena->nextAllocation + alignment : SIZE_MAX;
+    if (sizeIsValid && nextAllocOffset <= arena->capacity && totalSizeBytes <= arena->capacity - nextAllocOffset) {
         arena->nextAllocation = nextAllocOffset + totalSizeBytes;
         return (void*)((uintptr_t)arena->memory + (uintptr_t)nextAllocOffset);
     }
@@ -3951,12 +3972,12 @@ Clay_Arena Clay_CreateArenaWithCapacityAndMemory(size_t capacity, void *memory) 
 #ifndef CLAY_WASM
 void Clay_SetMeasureTextFunction(Clay_Dimensions (*measureTextFunction)(Clay_StringSlice text, Clay_TextElementConfig *config, void *userData), void *userData) {
     Clay_Context* context = Clay_GetCurrentContext();
-    Clay__MeasureText = measureTextFunction;
+    context->measureTextFunction = measureTextFunction;
     context->measureTextUserData = userData;
 }
 void Clay_SetQueryScrollOffsetFunction(Clay_Vector2 (*queryScrollOffsetFunction)(uint32_t elementId, void *userData), void *userData) {
     Clay_Context* context = Clay_GetCurrentContext();
-    Clay__QueryScrollOffset = queryScrollOffsetFunction;
+    context->queryScrollOffsetFunction = queryScrollOffsetFunction;
     context->queryScrollOffsetUserData = userData;
 }
 #endif
@@ -4042,7 +4063,9 @@ Clay_Context* Clay_Initialize(Clay_Arena arena, Clay_Dimensions layoutDimensions
     // Cacheline align memory passed in
     uintptr_t baseOffset = 64 - ((uintptr_t)arena.memory % 64);
     baseOffset = baseOffset == 64 ? 0 : baseOffset;
+    if (baseOffset > arena.capacity) return NULL;
     arena.memory += baseOffset;
+    arena.capacity -= baseOffset;
     Clay_Context *context = Clay__Context_Allocate_Arena(&arena);
     if (context == NULL) return NULL;
     // DEFAULTS
