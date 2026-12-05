@@ -23,12 +23,12 @@ pub enum TextAlignment {
 }
 
 pub struct TextElementConfig {
-    inner: *mut Clay_TextElementConfig,
+    pub(crate) inner: Clay_TextElementConfig,
 }
 
-impl From<TextElementConfig> for *mut Clay_TextElementConfig {
-    fn from(value: TextElementConfig) -> Self {
-        value.inner
+impl TextElementConfig {
+    pub(crate) unsafe fn store(self) -> *mut Clay_TextElementConfig {
+        unsafe { Clay__StoreTextElementConfig(self.inner) }
     }
 }
 
@@ -107,11 +107,12 @@ impl TextConfig {
         self
     }
 
-    /// Finalizes the text configuration and stores it in memory.
+    /// Finalizes the text configuration. Clay stores it when the text element is added.
     #[inline]
     pub fn end(&self) -> TextElementConfig {
-        let memory = unsafe { Clay__StoreTextElementConfig((*self).into()) };
-        TextElementConfig { inner: memory }
+        TextElementConfig {
+            inner: (*self).into(),
+        }
     }
 }
 
@@ -145,17 +146,28 @@ impl From<TextConfig> for Clay_TextElementConfig {
 }
 
 impl From<Clay_TextElementConfig> for TextConfig {
+    #[allow(non_upper_case_globals)]
     fn from(value: Clay_TextElementConfig) -> Self {
+        let wrap_mode = match value.wrapMode {
+            Clay_TextElementConfigWrapMode_CLAY_TEXT_WRAP_NEWLINES => {
+                TextElementConfigWrapMode::Newline
+            }
+            Clay_TextElementConfigWrapMode_CLAY_TEXT_WRAP_NONE => TextElementConfigWrapMode::None,
+            _ => TextElementConfigWrapMode::Words,
+        };
+        let alignment = match value.textAlignment {
+            Clay_TextAlignment_CLAY_TEXT_ALIGN_CENTER => TextAlignment::Center,
+            Clay_TextAlignment_CLAY_TEXT_ALIGN_RIGHT => TextAlignment::Right,
+            _ => TextAlignment::Left,
+        };
         Self {
             color: value.textColor.into(),
             font_id: value.fontId,
             font_size: value.fontSize,
             letter_spacing: value.letterSpacing,
             line_height: value.lineHeight,
-            wrap_mode: unsafe {
-                core::mem::transmute::<u8, TextElementConfigWrapMode>(value.wrapMode)
-            },
-            alignment: unsafe { core::mem::transmute::<u8, TextAlignment>(value.textAlignment) },
+            wrap_mode,
+            alignment,
         }
     }
 }
